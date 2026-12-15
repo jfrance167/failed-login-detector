@@ -135,6 +135,14 @@ only synthetic documentation addresses and local files; they perform no login
 attempts and contact no network hosts. GitHub Actions runs the suite on Python
 3.10 and 3.13 for every push and pull request.
 
+## File size and time windows
+
+Use `--max-input-bytes 16777216` to reject files larger than 16 MiB before
+decoding. The limit is optional and applies only to files. Oversized files
+return exit code 2 without analyzing a partial log. The detector sorts events
+by timestamp in memory, including when the input is out of order. Events
+exactly on the window boundary count toward the threshold.
+
 ## Limitations
 
 - Legacy Linux syslog timestamps omit the year and timezone. `--year` means the

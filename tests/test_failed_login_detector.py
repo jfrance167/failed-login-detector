@@ -7,6 +7,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -129,6 +130,23 @@ class DetectionTests(unittest.TestCase):
             for index in range(count)
         ]
 
+    def test_earliest_utc_date_and_inclusive_window(self) -> None:
+        records = detector.parse_jsonl("\n".join(
+            json.dumps({"timestamp": "0001-01-01T00:" + minute + ":00Z", "username": "demo"})
+            for minute in ("05", "00")
+        ))
+        self.assertEqual(len(detector.detect_failures(records, threshold=2, window_minutes=5)), 1)
+        self.assertEqual(detector.detect_failures(records, threshold=2, window_minutes=4), [])
+
+    def test_unrepresentable_utc_offset(self) -> None:
+        with self.assertRaisesRegex(ValueError, "UTC range"):
+            detector.parse_timestamp("0001-01-01T00:00:00+01:00")
+
+    def test_huge_year_reports_invalid_input(self) -> None:
+        line = "Sep 11 10:15:01 lab sshd[1200]: Failed password for admin from 192.0.2.1"
+        with self.assertRaisesRegex(ValueError, "syslog year"):
+            detector.parse_linux_auth_log(line, 10**20)
+
     def test_alerts_when_threshold_is_reached(self) -> None:
         alerts = detector.detect_failures(
             self.make_failures(5), threshold=5, window_minutes=10
@@ -215,6 +233,29 @@ class DetectionTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_window_overflow_is_a_json_error(self) -> None:
+        with redirect_stdout(StringIO()) as output:
+            code = detector.main(["--format", "demo", "--window", str(10**20), "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("window", json.loads(output.getvalue())["error"])
+
+    def test_optional_byte_limit_rejects_without_truncation(self) -> None:
+        data = b'{"username":"demo","timestamp":"2026-09-11T00:00:00Z"}\n'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_bytes(data)
+            for delta in (-1, 0, 1, 10**15):
+                with self.subTest(delta=delta), redirect_stdout(StringIO()) as output:
+                    code = detector.main([str(path), "--max-input-bytes", str(len(data) + delta), "--json"])
+                    result = json.loads(output.getvalue())
+                    if delta < 0:
+                        self.assertEqual(code, 2)
+                        self.assertIn("exceeds", result["error"])
+                    else:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(result["events_loaded"], 1)
+            self.assertEqual(path.read_bytes(), data)
+
     def test_demo_json_is_machine_readable(self) -> None:
         output = StringIO()
         with redirect_stdout(output):

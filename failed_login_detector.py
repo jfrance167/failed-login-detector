@@ -119,7 +119,10 @@ def parse_timestamp(value: str) -> datetime:
         raise ValueError(f"invalid ISO-8601 timestamp: {value!r}") from exc
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return timestamp.astimezone(timezone.utc)
+    try:
+        return timestamp.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("timestamp falls outside the supported UTC range") from exc
 
 
 def normalized_field(value: object, default: str) -> str:
@@ -208,6 +211,8 @@ def parse_linux_auth_log(text: str, year: int) -> list[LoginFailure]:
             ):
                 current_year += 1
             previous_legacy_month = partial.month
+            if not 1 <= current_year <= 9999:
+                raise ValueError("syslog year must be between 1 and 9999")
             timestamp = partial.replace(year=current_year, tzinfo=timezone.utc)
 
         failures.append(
@@ -390,7 +395,10 @@ def detect_failures(
     if group_by not in {"source", "username", "source-user"}:
         raise ValueError(f"unsupported grouping: {group_by}")
 
-    window = timedelta(minutes=window_minutes)
+    try:
+        window = timedelta(minutes=window_minutes)
+    except OverflowError as exc:
+        raise ValueError("window is too large") from exc
     queues: dict[tuple[str, ...], deque[LoginFailure]] = defaultdict(deque)
     active_alerts: dict[tuple[str, ...], Alert] = {}
     active_users: dict[tuple[str, ...], set[str]] = {}
@@ -401,8 +409,8 @@ def detect_failures(
     for failure in sorted(failures, key=lambda item: item.timestamp):
         key = group_key(failure, group_by)
         recent = queues[key]
-        cutoff = failure.timestamp - window
-        while recent and recent[0].timestamp < cutoff:
+        # Compare elapsed time to avoid subtracting past the earliest UTC date.
+        while recent and failure.timestamp - recent[0].timestamp > window:
             recent.popleft()
 
         if key in active_alerts and len(recent) < threshold:
@@ -504,7 +512,23 @@ def load_failures(args: argparse.Namespace) -> list[LoginFailure]:
 
     path = Path(args.input)
     try:
-        text = decode_log_bytes(path.read_bytes())
+        limit = getattr(args, "max_input_bytes", None)
+        if limit is None:
+            data = path.read_bytes()
+        else:
+            if not 1 <= limit < sys.maxsize:
+                raise ValueError("invalid input byte limit")
+            # Read at most one extra byte without allocating the entire limit.
+            chunks = []
+            remaining = limit
+            with path.open("rb") as stream:
+                while block := stream.read(min(65536, remaining + 1)):
+                    remaining -= len(block)
+                    if remaining < 0:
+                        raise ValueError(f"input exceeds {limit} bytes")
+                    chunks.append(block)
+            data = b"".join(chunks)
+        text = decode_log_bytes(data)
     except OSError as exc:
         raise ValueError(f"could not read {path}: {exc}") from exc
 
@@ -550,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_int,
         default=datetime.now().year,
         help="year for Linux syslog records that omit it",
+    )
+    parser.add_argument(
+        "--max-input-bytes",
+        type=positive_int,
+        help="reject larger input files before parsing (default: no limit)",
     )
     parser.add_argument(
         "--max-events",
